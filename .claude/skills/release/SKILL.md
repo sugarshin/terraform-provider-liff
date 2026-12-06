@@ -1,178 +1,149 @@
 ---
 name: release
 description: >-
-  End-to-end release workflow for this Terraform provider (terraform-provider-liff):
-  run pre-flight gates, pick the next SemVer, push the vX.Y.Z tag that triggers the
-  GoReleaser release workflow, then verify the GitHub Release artifacts and Terraform
-  Registry ingestion. Invoke manually with /release — optionally passing the bump or
-  version, e.g. "/release patch", "/release minor", "/release major", or
-  "/release v0.0.5". Manual-only, because it pushes a public git tag and publishes a
-  release.
+  Cut a new versioned release of terraform-provider-liff: check that everything
+  merged since the last tag is green, pick the next SemVer, push the vX.Y.Z tag that
+  triggers the GoReleaser workflow, then verify the GitHub Release and Terraform
+  Registry ingestion.
 disable-model-invocation: true
 ---
 
 # Release terraform-provider-liff
 
-Cut and verify a new versioned release of this provider.
+User argument (may be empty): $ARGUMENTS
 
-**Invocation:** run manually via `/release`. If the user passed an argument
-(`$ARGUMENTS`) it selects the target version in step 2 — a bump keyword (`patch` /
-`minor` / `major`) or an explicit version (`v0.0.5`). With no argument, infer the bump
-from the diff and confirm. This skill is `disable-model-invocation` because it performs
-an irreversible, outward-facing action (pushing a tag → public release → Registry
-publish), so it should only ever run when the user explicitly asks for it.
+A bump keyword (`patch` / `minor` / `major`) or an explicit version (`vX.Y.Z`).
+Empty means: infer the bump from what is shipping and propose it.
 
-## How releasing works here (mechanism)
+## How a release happens
 
-A release is triggered **entirely by pushing a `vX.Y.Z` git tag** — there is no manual
-publish step:
+Pushing a `vX.Y.Z` tag is the release. `.github/workflows/release.yml` (on tag push
+`v*`) runs a `Test` job (build + unit tests), then a `Release` job: GoReleaser builds the
+per-os/arch zips, `SHA256SUMS`, its GPG `.sig` and the manifest, and creates the GitHub
+Release with GitHub-generated release notes. The Terraform Registry (`sugarshin/liff`)
+then ingests the GitHub Release on its own via webhook; nothing in the workflow calls
+it. Registry setup (repo claim, GPG key) is done and is not part of a release.
 
-```
-git push origin vX.Y.Z
-      │
-      ▼
-.github/workflows/release.yml   (on: push tags 'v*')
-      ├─ test  job    → go build + go test
-      └─ release job  → GoReleaser (release --clean)
-                         builds all os/arch zips, SHA256SUMS, GPG .sig, manifest.json
-                         and creates the GitHub Release
-      │
-      ▼  (outside the workflow — Terraform Registry webhook)
-Terraform Registry auto-ingests the new version → registry.terraform.io/providers/sugarshin/liff
-```
+Two facts drive everything below:
 
-Key facts (verified):
-- The **GitHub Actions workflow does NOT call the Registry**. It only produces a
-  correctly-formatted, GPG-signed GitHub Release. The Registry ingests it on its own,
-  usually within a few minutes.
-- **One-time setup is already done** (repo claimed on the Registry + GPG public key
-  registered). `v0.0.1`–`v0.0.3` released and ingested successfully, so no setup work
-  is needed for a new release.
-- Provider address on the Registry is **`sugarshin/liff`** (namespace `sugarshin`,
-  type `liff`).
-- There is currently **no `CHANGELOG.md`** and GoReleaser's changelog is disabled
-  (`.goreleaser.yml` → `changelog.disable: true`), so the GitHub Release body comes out
-  empty. See "If a changelog is later added" below.
+- **Registry versions are immutable.** Once ingested, a version number can never be
+  published again. A mistake that reaches the Registry costs a version number, which is
+  why the gates come before the tag and the user approves the tag push.
+- **Nothing on `main` is CI-tested as it stands.** `test.yml` (lint, generate, unit,
+  acceptance) runs only on `pull_request`, never on push to `main`, so `main` commits
+  have no runs of their own. CI evidence lives on the merged PRs; the merged result on
+  `main` is covered only by the local gates.
 
-## Procedure
+## 1. Preconditions
 
-Work through these steps in order. **Steps 1–2 are read-only; step 4 (tag push) is the
-irreversible, outward-facing action — always confirm with the user before it.**
+After `git fetch origin --tags`: on `main`, clean tree, `HEAD` equal to `origin/main`.
+Otherwise stop and say why; never tag a dirty or out-of-sync tree.
 
-### 1. Pre-flight checks (must all pass)
+## 2. What is shipping, and is it green
 
-```bash
-git fetch origin --tags
-git rev-parse --abbrev-ref HEAD                 # expect: main
-git status --porcelain                          # expect: empty (clean tree)
-[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && echo "in sync" || echo "NOT in sync"
-gh run list --workflow test.yml --branch main --limit 1   # expect the latest to be: success
-```
+- The latest release is the highest SemVer `v*` tag
+  (`git tag --list 'v*' --sort=-v:refname`), not `git describe`, which only sees tags
+  reachable from `HEAD`.
+- The shipping set is `<latest tag>..origin/main`. PRs land as merge commits titled
+  `Merge pull request #N ...`; every one of those PRs must have all checks passing
+  (`gh pr checks N`).
+- A first-parent commit that is not a merge was pushed to `main` directly and never ran
+  CI: list those for the user.
+- If nothing has shipped since the latest tag, there is nothing to release: say so and
+  stop.
 
-Release from `main`, fully in sync with `origin/main`, clean working tree, and with the
-latest `main` Test run green. If any fails, stop and surface it — don't tag a dirty or
-behind tree.
+## 3. Local gates on HEAD
 
-**Recommended local gates** (the release workflow only runs `go build` + `go test`, so
-run these to catch what CI won't):
+They exist because the combination on `main` was never tested (see above).
 
-```bash
-make test
-make lint
-make generate && git status --porcelain   # docs/ MUST stay clean; a diff means docs are
-                                           # stale and must be committed BEFORE releasing
-```
+- `make test` must pass.
+- `make generate` must leave the tree clean. A diff means `docs/` is stale: it needs a
+  commit on `main` first, then start over.
+- `make lint`: tell a lint *finding* apart from the *tool* failing. Findings stop the
+  release. If golangci-lint itself crashes — e.g. it panics with
+  `file requires newer Go version`, meaning the local binary was built with an older Go
+  than the local toolchain — that is the environment, not the code: rely on the lint
+  step of the latest merged PR's `Build` check (CI runs golangci-lint `latest`), report
+  the substitution in the confirmation, and suggest reinstalling golangci-lint with the
+  current Go without doing it unasked. Never use "environment problem" to wave away
+  actual findings.
 
-`docs/` is generated by `tfplugindocs`; CI fails if it's out of date, so a non-empty diff
-here means you need a commit on `main` first, then restart from step 1.
+## 4. Pick the version
 
-### 2. Pick the next version
+- With an argument: an explicit version is used as-is (it must be greater than the
+  latest tag); a bump keyword is applied to the latest tag.
+- Without one, propose a bump from the shipping set and say why:
+  - **patch** — fixes, dependency updates, CI/docs only (the common case: mostly
+    Renovate).
+  - **minor** — new resource / data source / schema field. While still `0.x`, breaking
+    changes go here too.
+  - **major** — breaking changes once at `1.0.0` or later.
+- The version must not exist yet: no such tag on `origin`
+  (`git ls-remote --tags origin vX.Y.Z`), and the Registry must return 404 for
+  `https://registry.terraform.io/v1/providers/sugarshin/liff/X.Y.Z`.
 
-```bash
-git describe --tags --abbrev=0                              # latest tag, e.g. v0.0.3
-git log --oneline "$(git describe --tags --abbrev=0)"..main # what's shipping since then
-```
+## 5. Confirm with the user
 
-**If `$ARGUMENTS` was given**, use it directly:
-- an explicit version (`v0.0.5`) → use as-is (validate it's greater than the latest tag).
-- a bump keyword (`patch` / `minor` / `major`) → apply it to the latest tag.
+The confirmation is what the user approves on, so it carries everything they need:
 
-**Otherwise**, choose the SemVer bump from the diff and tell the user which and why:
-- **patch** (`z+1`) — bug fixes, dependency bumps, CI/docs only (the common case here,
-  since most changes are Renovate updates).
-- **minor** (`y+1`, reset `z`) — new resource / data source / schema field (backward
-  compatible).
-- **major** (`x+1`, reset `y,z`) — breaking schema/behavior change. (Still `0.x` here, so
-  breaking changes conventionally go in a minor bump until `1.0.0`.)
+- the version and the full target commit SHA
+- what is shipping: PR numbers, briefly grouped (security updates, dependencies,
+  features, fixes), plus any direct pushes from step 2
+- every gate's result: passed / substituted (with what, and why) / skipped. Never
+  present a substituted or skipped gate as passed.
+- that the tag publishes immediately and the number cannot be reused once the Registry
+  has it
 
-### 3. Confirm
+Do not push without an explicit yes.
 
-Show the user: the exact version to tag, the target commit (`git rev-parse --short HEAD`),
-and the one-line summary of what's shipping. Get an explicit go-ahead before proceeding —
-pushing a tag kicks off a public release and Registry ingestion.
+## 6. Tag and push
 
-### 4. Tag and push (triggers the release)
+Tag the confirmed SHA explicitly, so the tag cannot drift if `HEAD` moved. Use an
+annotated tag:
 
 ```bash
-git tag -a vX.Y.Z -m "vX.Y.Z"
+git tag -a vX.Y.Z <confirmed-sha> -m "vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-Use an **annotated** tag (`-a`) to match the existing `v0.0.1`–`v0.0.3` tags.
+## 7. Watch the workflow
 
-### 5. Watch CI
+- A tag-push run carries the tag name as its branch:
+  `gh run list --workflow release.yml --branch vX.Y.Z`. It can take a few seconds to
+  appear. Do not take the latest release run without that filter — it may be the
+  previous release.
+- Run `gh run watch <id> --exit-status` in the background (`run_in_background`) and
+  tell the user it is running and roughly how long it takes (usually 5–6 min: `Test`
+  ~1 min, `Release` ~4–5 min). Do not block silently in the foreground.
+- Both jobs must succeed.
 
-Give the run a couple of seconds to register, then:
+## 8. Verify and report
 
-```bash
-gh run list --workflow release.yml --limit 1
-gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId -q '.[0].databaseId')" --exit-status
-```
+- `gh release view vX.Y.Z`: the assets include the per-os/arch
+  `terraform-provider-liff_X.Y.Z_{os}_{arch}.zip` files,
+  `terraform-provider-liff_X.Y.Z_SHA256SUMS`, its `.sig`, and
+  `terraform-provider-liff_X.Y.Z_manifest.json` — the Registry requires all of them.
+  The release notes should list the shipped PRs.
+- Registry: `https://registry.terraform.io/v1/providers/sugarshin/liff/X.Y.Z` returns
+  200 once live, 404 until then. Ingestion usually lags a few minutes, so poll in the
+  background (every ~30 s, giving up after ~20 min) instead of checking once.
+- Report the workflow result, the release URL and the Registry status. If the Registry
+  still returns 404 when polling gives up, say so plainly and ask the user to check the
+  provider on registry.terraform.io; do not re-tag.
 
-Both the `test` and `release` jobs must succeed.
+## If something goes wrong
 
-### 6. Verify the release
-
-```bash
-gh release view vX.Y.Z
-```
-
-Confirm the assets include, for this version: the per-os/arch `..._{os}_{arch}.zip` files,
-`terraform-provider-liff_X.Y.Z_SHA256SUMS`, its `..._SHA256SUMS.sig`, and
-`terraform-provider-liff_X.Y.Z_manifest.json`. These are what the Registry requires.
-
-Then confirm Registry ingestion (may lag a few minutes behind the GitHub Release):
-
-```bash
-curl -s -o /dev/null -w "%{http_code}\n" https://registry.terraform.io/v1/providers/sugarshin/liff/X.Y.Z
-# 200 = ingested and live; 404 = not yet, wait and retry
-```
-
-Report the result: workflow status, release URL, and whether the Registry has the new
-version live.
-
-## If something goes wrong (rollback a bad tag)
-
-If the workflow failed or the tag pointed at the wrong commit **and the Registry has NOT
-yet ingested it**:
+If the workflow failed or the tag points at the wrong commit, **and the Registry still
+returns 404** for that version, the tag can be withdrawn. These commands delete public
+state, so confirm with the user first:
 
 ```bash
-git push origin :refs/tags/vX.Y.Z    # delete the remote tag
-git tag -d vX.Y.Z                    # delete the local tag
-gh release delete vX.Y.Z --yes       # delete the GitHub Release if one was created
+git push origin :refs/tags/vX.Y.Z
+git tag -d vX.Y.Z
+gh release delete vX.Y.Z --yes   # only if a GitHub Release was created
 ```
 
-Then fix the underlying problem, and re-release.
+Then fix the cause and release again.
 
-**Important — Registry versions are immutable.** Once the Terraform Registry has ingested a
-version number, it **cannot be re-published** under the same number. If a broken release
-already reached the Registry, do **not** try to reuse the number — bump to the next patch
-(e.g. `vX.Y.(Z+1)`) and release that instead.
-
-## If a changelog is later added
-
-If the project adopts a committed `CHANGELOG.md` (release-prep flow), insert a step
-**between 3 and 4**: regenerate/confirm the changelog for the new version, merge that
-change into `main` first, then tag the commit that includes it (so the tag captures the
-changelog). If instead only GitHub Release notes are adopted (`.github/release.yml`
-categories), no extra manual step is needed — the notes generate on release automatically.
+If the version already reached the Registry, do not reuse the number: fix forward with
+the next patch version.
